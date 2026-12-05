@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from fresh_index_ledger.api import LedgerApplication
+from fresh_index_ledger.api import LedgerApplication, invoke_endpoint
 from fresh_index_ledger.core.epoch_db import (
     EpochLedgerStore,
     EpochWindowConflictError,
@@ -19,6 +19,7 @@ from fresh_index_ledger.core.epoch_db import (
 from fresh_index_ledger.depot_delta_ingest.contracts import IngestBatchRequest
 from fresh_index_ledger.epoch_activator.contracts import EpochCandidate
 from fresh_index_ledger.inverted_segmenter.contracts import SegmentBuildRequest
+from fresh_index_ledger.publish_gateway.contracts import PublishConflictError
 from fresh_index_ledger.posting_query_engine.contracts import DepotSearchRequest
 from fresh_index_ledger.shard_rollback.contracts import RollbackDirective
 
@@ -233,6 +234,105 @@ def _open_app(db_path: str, segment_dir: str, config_path: str | None) -> Ledger
     return LedgerApplication(store)
 
 
+def run_stream_scenario(sample_dir: Path | None = None) -> dict[str, Any]:
+    """Replay the out-of-order stream sample: adjudication, correction lane, idempotent replay,
+    price-regression guard, and conflict orphan cleanup with retry evidence."""
+    samples = sample_dir or (_repo_root() / "sample_data")
+    cfg = load_depot_config(_repo_root() / "configs" / "depot_index.json")
+    data = _load_json(samples / "out_of_order_stream.json")
+    depot_id = data["depot_id"]
+    key = data["idempotency_key"]
+
+    with tempfile.TemporaryDirectory(prefix="fresh_ledger_stream_") as tmp:
+        tmp_path = Path(tmp)
+        store = EpochLedgerStore(tmp_path / "stream.sqlite3", tmp_path / "segments", config=cfg)
+        app = LedgerApplication(store)
+
+        receipt = app.handle_publish_stream(data)
+
+        code_replay, replay_body = invoke_endpoint(app, "POST", "/api/publish_stream", data)
+        code_get, fetched = invoke_endpoint(
+            app,
+            "GET",
+            "/api/publish_receipt",
+            None,
+            {"depot_id": depot_id, "idempotency_key": key},
+        )
+
+        pear_search = app.handle_search(
+            {
+                "depot_id": depot_id,
+                "query": "库尔勒香梨",
+                "query_ts": "2026-12-04T12:35:00Z",
+                "top_k": 5,
+                "use_cache": False,
+            }
+        )
+        pear_price = next(
+            (hit["price_cents"] for hit in pear_search.get("hits", []) if hit["sku_id"] == "SKU-PEAR-220"),
+            None,
+        )
+
+        pointer = app.activator.get_active_pointer(depot_id)
+        active_payload = app.segmenter.load_segment_payload(pointer.active_segment_id)
+        final_prices = {sku: int(doc["price_cents"]) for sku, doc in active_payload["documents"].items()}
+
+        probe = data["conflict_probe"]
+        code_conf, conf_body = invoke_endpoint(app, "POST", "/api/publish_stream", probe)
+        conflict_segment_id = conf_body.get("segment_id")
+        conflict_cleanup = conf_body.get("cleanup")
+        orphan_file = (
+            store.segment_dir / depot_id / f"{conflict_segment_id}.json"
+            if conflict_segment_id
+            else None
+        )
+        conflict_orphan_file_exists = bool(orphan_file is not None and orphan_file.is_file())
+
+        code_conf_retry, conf_retry_body = invoke_endpoint(app, "POST", "/api/publish_stream", probe)
+
+        with store.read_session() as conn:
+            catalog_rows = int(conn.execute("SELECT COUNT(*) AS c FROM segment_catalog").fetchone()["c"])
+            receipt_rows = int(conn.execute("SELECT COUNT(*) AS c FROM publish_receipts").fetchone()["c"])
+            decision_rows = int(conn.execute("SELECT COUNT(*) AS c FROM publish_event_decisions").fetchone()["c"])
+        depot_segment_dir = store.segment_dir / depot_id
+        segment_files = sorted(p.name for p in depot_segment_dir.glob("*.json")) if depot_segment_dir.is_dir() else []
+
+    return {
+        "mode": "stream",
+        "depot_id": depot_id,
+        "policy": receipt["policy"]["policy_name"],
+        "receipt_status": receipt["status"],
+        "segment_id": receipt["segment_id"],
+        "epoch_id": receipt["epoch_id"],
+        "counts": receipt["counts"],
+        "decisions": [
+            {"event_id": d["event_id"], "decision": d["decision"], "reason_code": d["reason_code"]}
+            for d in receipt["decisions"]
+        ],
+        "replay_http_status": code_replay,
+        "replay_idempotent": replay_body.get("idempotent_replay"),
+        "replay_same_segment": replay_body.get("segment_id") == receipt["segment_id"],
+        "receipt_lookup_status": code_get,
+        "receipt_lookup_same_id": fetched.get("receipt_id") == receipt["receipt_id"],
+        "final_prices": final_prices,
+        "pear_correction_search_price": pear_price,
+        "milk_old_price_rejected": not any(
+            d["event_id"] == "ooo-milk-301-old-delayed" and d["decision"] == "ACCEPTED"
+            for d in receipt["decisions"]
+        ),
+        "conflict_http_status": code_conf,
+        "conflict_code": conf_body.get("conflict_code"),
+        "conflict_cleanup": conflict_cleanup,
+        "conflict_orphan_file_exists": conflict_orphan_file_exists,
+        "conflict_retry_http_status": code_conf_retry,
+        "conflict_retry_attempt": conf_retry_body.get("attempt_count"),
+        "catalog_segment_rows": catalog_rows,
+        "publish_receipt_rows": receipt_rows,
+        "publish_decision_rows": decision_rows,
+        "segment_files": segment_files,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fresh_index_ledger",
@@ -242,8 +342,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("demo", help="Run clean end-to-end demonstration pipeline")
     sub.add_parser("degraded", help="Run dirty-stream and guard verification scenario")
+    sub.add_parser(
+        "stream-demo",
+        help="Run out-of-order adjudication, correction, idempotent replay, and orphan-cleanup scenario",
+    )
 
-    for name in ("publish", "revoke", "rollback", "reconcile"):
+    for name in ("publish", "publish-stream", "revoke", "rollback", "reconcile"):
         cmd = sub.add_parser(name, help=f"Execute {name} operation from JSON payload file")
         cmd.add_argument("--db", required=True, help="Path to SQLite WAL ledger database")
         cmd.add_argument("--segments", required=True, help="Directory for immutable JSON segments")
@@ -270,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
         result = run_demo_scenario()
     elif args.command == "degraded":
         result = run_degraded_scenario()
+    elif args.command == "stream-demo":
+        result = run_stream_scenario()
     elif args.command == "search":
         app = _open_app(args.db, args.segments, args.config)
         result = app.handle_search(
@@ -281,6 +387,14 @@ def main(argv: list[str] | None = None) -> int:
                 "category_filter": args.category,
             }
         )
+    elif args.command == "publish-stream":
+        app = _open_app(args.db, args.segments, args.config)
+        payload = _load_json(Path(args.input))
+        try:
+            result = app.handle_publish_stream(payload)
+        except PublishConflictError as exc:
+            print(json.dumps(exc.receipt.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+            return 2
     else:
         app = _open_app(args.db, args.segments, args.config)
         payload = _load_json(Path(args.input))

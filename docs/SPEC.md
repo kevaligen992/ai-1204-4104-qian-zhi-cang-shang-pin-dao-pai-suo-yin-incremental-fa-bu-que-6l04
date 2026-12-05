@@ -5,7 +5,7 @@
 `fresh_index_ledger` 使用 Python 3.11 纯标准库运行，所有状态由两部分持久化载体承载：
 
 1. **不可变倒排段快照文件（JSON）**：按 `SEGMENT_STORE_DIR/<depot_id>/<segment_id>.json` 落盘，写入时通过临时文件 + `fsync` + `os.replace` 保证原子性，并在 `segment_catalog` 表记录 SHA-256 摘要，读取与回滚前均执行摘要验签。
-2. **SQLite WAL 账本数据库**：启用 `PRAGMA journal_mode=WAL` 与 `BEGIN IMMEDIATE` 写事务，维护 8 张核心状态表：
+2. **SQLite WAL 账本数据库**：启用 `PRAGMA journal_mode=WAL` 与 `BEGIN IMMEDIATE` 写事务，维护 12 张核心状态表：
    - `delta_quarantine`：记录被时间窗口与未来泄漏守卫拦截的异常 SKU 增量事件。
    - `segment_catalog`：注册每个不可变倒排段的文档数、词项数、路径与 SHA-256 摘要。
    - `depot_epochs`：每前置仓一行，保存当前 `active_epoch_id`、`active_segment_id`、`version`、`tombstone_version`、`cache_generation` 与 `fingerprint`。
@@ -14,6 +14,10 @@
    - `rollback_journal`：记录每次回滚的源世代、目标世代、新旧指纹与失效缓存条数。
    - `query_cache_registry`：按 `(depot_id, cache_key)` 存储查询缓存，命中时严格校验 `epoch_id`、`tombstone_version`、`cache_generation` 与 `fingerprint`。
    - `reconciliation_receipts`：存储带 SHA-256 签名的仓级库存对账凭证。
+   - `publish_receipts`：乱序流发布回执与 `(depot_id, idempotency_key)` 幂等键、请求哈希、终态、冲突码与清理证据。
+   - `publish_event_decisions`：逐报文裁决（`decision` / `reason_code` / 中文 `basis` / 次序键），按 `(receipt_id, attempt_no, arrival_index)` 唯一保留每次尝试。
+   - `sku_order_watermarks`：每仓每 SKU 的普通报文 `(sequence_no, event_ts)` 商品水位与修正通道 `last_correction_id/seq` 双坐标。
+   - `applied_change_events`：已成功发布事件的 `event_id` / `correction_id` 身份、载荷哈希、车道与所属段，支撑跨请求重放与硬冲突判定。
 
 ## 2. 核心算法与不变式
 
@@ -25,6 +29,7 @@
   - BM25 通过饱和函数 `s / (s + 2.5)` 映射至 `[0, 1)`，与基于更新时间半衰期及剩余保质期的鲜度分 `[0, 1]`、归一化 RRF 分加权融合，排序键固定为 `(-final_score, -normalized_bm25, -freshness_score, sku_id)`。
 - **缺货撤单传播**：当剩余库存 `remaining_qty <= safety_stock_floor` 或原因为强撤原因（`stockout` / `order_cancel_shortage` / `cold_chain_break` / `quality_recall`）时写入墓碑并同步至预约世代，实时递增 `tombstone_version` 与 `cache_generation`。
 - **回滚与缓存失效**：回滚校验目标段 SHA-256 完整性后原子切回旧世代，可选保留活跃缺货墓碑，清空该仓 `query_cache_registry` 并递增 `cache_generation` 与轮换指纹。
+- **乱序裁定双车道（M8，详见 `docs/OUT_OF_ORDER_POLICY.md`）**：普通价库报文以 `(sequence_no, event_ts)` 为商品次序键，不新于该 SKU 已发布水位（含批内临时水位）一律 `REJECTED_STALE`，防过期价格倒灌；显式修正标记 + 稳定 `correction_id` 的追溯修正走独立修正车道，不受旧业务时刻水位限制但按 `correction_seq` 单调、按 `correction_id` 幂等。被接纳事件按权威业务次序（历史修正定位到被修正事实）折叠进**全新独立段**，旧段不改。世代切换冲突时补偿删除未被引用的暂存段（无孤儿段）；同一 `idempotency_key` 的成功重试回放原回执且不产生重复段/世代/水位。
 
 ## 3. HTTP API 契约
 
@@ -34,7 +39,9 @@
 | --- | --- | --- | --- |
 | `GET` | `/healthz` | 存活与 SQLite WAL 模式检查 | `200` |
 | `GET` | `/routes` | 列出所有可用接口元信息 | `200` |
-| `POST` | `/api/publish` | 增量校验 -> 构建段 -> 原子切换世代 | `400` / `409` / `422` |
+| `POST` | `/api/publish` | 增量校验 -> 构建段 -> 原子切换世代（旧入口，冲突时同样清理孤儿段） | `400` / `409` / `422` |
+| `POST` | `/api/publish_stream` | 乱序流裁定（双车道口径）-> 独立段 -> 原子切换 -> 逐报文依据回执；冲突返回带 `cleanup` 证据的 `CONFLICT_FAILED` 回执 | `400` / `409` / `422` |
+| `GET` | `/api/publish_receipt` | 按 `depot_id` + `idempotency_key` 回查持久化发布回执 | `200` / `400` / `404` |
 | `POST` | `/api/revoke` | 写入缺货/撤单墓碑并轮换指纹 | `400` / `422` |
 | `POST` | `/api/rollback` | 回滚前置仓世代并使旧缓存失效 | `409` / `422` |
 | `POST` | `/api/search` | 执行多字段 BM25 + 鲜度融合检索 | `400` / `422` |
@@ -46,5 +53,7 @@
 
 - `demo`：在临时目录回放完整发布、检索、缺货撤单、库存对账与回滚流程并输出 JSON。
 - `degraded`：在临时目录回放脏数据流（未来价泄漏、无效窗口、世代区间冲突、旧版本写冲突、零命中检索与回滚失效）并输出 JSON。
+- `stream-demo`：在临时目录回放乱序流裁定（旧普通报文拦弃、追溯修正接纳、修正序号竞争、批内去重、未来价隔离、同键幂等回放、409 冲突孤儿清理与重试）并输出 JSON 摘要。
 - `publish` / `revoke` / `rollback` / `reconcile`：接受 `--db`、`--segments`、`--input` 执行单步操作。
+- `publish-stream`：接受 `--db`、`--segments`、`--config`、`--input`，执行 M8 乱序裁定发布并打印回执；冲突时打印 `CONFLICT_FAILED` 回执并以退出码 2 结束。
 - `search`：接受 `--db`、`--segments`、`--depot`、`--query`、`--query-ts`、`--top-k` 执行实时检索。

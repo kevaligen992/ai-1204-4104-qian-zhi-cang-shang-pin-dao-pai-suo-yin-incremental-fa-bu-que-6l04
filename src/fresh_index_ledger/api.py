@@ -30,6 +30,9 @@ from fresh_index_ledger.epoch_activator.service import EpochActivatorService
 from fresh_index_ledger.index_reconciler.service import IndexReconcilerService
 from fresh_index_ledger.inverted_segmenter.contracts import SegmentBuildRequest
 from fresh_index_ledger.inverted_segmenter.service import InvertedSegmentService
+from fresh_index_ledger.publish_gateway.contracts import PublishConflictError, PublishGatewayError
+from fresh_index_ledger.publish_gateway.orphan_cleanup import discard_staged_segment
+from fresh_index_ledger.publish_gateway.service import PublishStreamService
 from fresh_index_ledger.posting_query_engine.contracts import DepotSearchRequest
 from fresh_index_ledger.posting_query_engine.service import PostingQueryService
 from fresh_index_ledger.shard_rollback.contracts import RollbackDirective
@@ -40,6 +43,16 @@ ROUTE_SPEC: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "Liveness and SQLite WAL readiness probe"},
     {"method": "GET", "path": "/routes", "summary": "List available diagnostic and operational endpoints"},
     {"method": "POST", "path": "/api/publish", "summary": "Validate SKU deltas, build segment, and atomically switch epoch"},
+    {
+        "method": "POST",
+        "path": "/api/publish_stream",
+        "summary": "Adjudicate out-of-order price/stock stream, publish independent segment, return ruling receipt",
+    },
+    {
+        "method": "GET",
+        "path": "/api/publish_receipt",
+        "summary": "Fetch a persisted publish receipt by idempotency_key query parameter",
+    },
     {"method": "POST", "path": "/api/revoke", "summary": "Write stockout or order-cancel tombstones for active depot epoch"},
     {"method": "POST", "path": "/api/rollback", "summary": "Roll back depot epoch pointer and invalidate stale query caches"},
     {"method": "POST", "path": "/api/search", "summary": "Run multi-field BM25 + freshness rank fusion against live epoch"},
@@ -55,6 +68,7 @@ class LedgerApplication:
         self.ingest = DeltaIngestService(store)
         self.segmenter = InvertedSegmentService(store)
         self.activator = EpochActivatorService(store)
+        self.publish_stream = PublishStreamService(store)
         self.revoker = StockoutRevokerService(store)
         self.rollback = ShardRollbackService(store)
         self.query_engine = PostingQueryService(store)
@@ -94,22 +108,63 @@ class LedgerApplication:
                 parent_segment_id=parent_seg,
             )
         )
-        activation = self.activator.activate_epoch(
-            EpochCandidate(
-                depot_id=depot_id,
-                epoch_id=epoch_id,
-                segment_id=seg_result.manifest.segment_id,
-                window_start_ts=window_start,
-                window_end_ts=window_end,
-                expected_version=expected_version,
-                committed_ts=cutoff_ts,
+        try:
+            activation = self.activator.activate_epoch(
+                EpochCandidate(
+                    depot_id=depot_id,
+                    epoch_id=epoch_id,
+                    segment_id=seg_result.manifest.segment_id,
+                    window_start_ts=window_start,
+                    window_end_ts=window_end,
+                    expected_version=expected_version,
+                    committed_ts=cutoff_ts,
+                )
             )
-        )
+        except LedgerError:
+            # Conflict/guard failure must not leave the freshly staged segment as an orphan.
+            discard_staged_segment(
+                self.store,
+                depot_id,
+                seg_result.manifest.segment_id,
+                reason="legacy_publish_activation_failed",
+            )
+            raise
         return {
             "ingest": ingest_report.to_dict(),
             "segment": seg_result.to_dict(),
             "activation": activation.to_dict(),
         }
+
+    def handle_publish_stream(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Adjudicate an out-of-order stream and return the ruling receipt.
+
+        Conflict failures raise :class:`PublishConflictError` carrying a receipt
+        whose ``cleanup`` block proves the staged segment was removed.
+        """
+        return self.publish_stream.handle_payload(payload)
+
+    def handle_publish_receipt(self, query_params: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        """Look up a persisted publish receipt via ``idempotency_key`` query param."""
+        key = str(query_params.get("idempotency_key", "")).strip()
+        depot_id = str(query_params.get("depot_id", "")).strip()
+        if not key:
+            return int(HTTPStatus.BAD_REQUEST), {
+                "error": "missing_idempotency_key",
+                "detail": "query parameter idempotency_key is required",
+            }
+        if not depot_id:
+            return int(HTTPStatus.BAD_REQUEST), {
+                "error": "missing_depot_id",
+                "detail": "query parameter depot_id is required",
+            }
+        receipt = self.publish_stream.get_receipt(depot_id, key)
+        if receipt is None:
+            return int(HTTPStatus.NOT_FOUND), {
+                "error": "publish_receipt_not_found",
+                "depot_id": depot_id,
+                "idempotency_key": key,
+            }
+        return int(HTTPStatus.OK), receipt
 
     def handle_revoke(self, payload: dict[str, Any]) -> dict[str, Any]:
         depot_id = str(payload["depot_id"])
@@ -181,6 +236,10 @@ class LedgerApplication:
                 return int(HTTPStatus.OK), {"routes": ROUTE_SPEC}
             if verb == "POST" and clean_path == "/api/publish":
                 return int(HTTPStatus.OK), self.handle_publish(payload)
+            if verb == "POST" and clean_path == "/api/publish_stream":
+                return int(HTTPStatus.OK), self.handle_publish_stream(payload)
+            if verb == "GET" and clean_path == "/api/publish_receipt":
+                return self.handle_publish_receipt(query_params or {})
             if verb == "POST" and clean_path == "/api/revoke":
                 return int(HTTPStatus.OK), self.handle_revoke(payload)
             if verb == "POST" and clean_path == "/api/rollback":
@@ -195,8 +254,16 @@ class LedgerApplication:
                 "path": clean_path,
                 "query_params": query_params or {},
             }
+        except PublishConflictError as exc:
+            return int(HTTPStatus.CONFLICT), exc.receipt.to_dict()
         except (StaleEpochCommitError, EpochWindowConflictError) as exc:
             return int(HTTPStatus.CONFLICT), {"error": type(exc).__name__, "detail": str(exc)}
+        except PublishGatewayError as exc:
+            body: dict[str, Any] = {"error": type(exc).__name__, "detail": str(exc)}
+            reason_code = getattr(exc, "reason_code", None)
+            if reason_code:
+                body["reason_code"] = reason_code
+            return int(HTTPStatus.CONFLICT), body
         except (WindowBoundaryError, FutureLeakageError, ValueError, KeyError) as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": type(exc).__name__, "detail": str(exc)}
         except (RollbackTargetError, SegmentIntegrityError, LedgerError) as exc:

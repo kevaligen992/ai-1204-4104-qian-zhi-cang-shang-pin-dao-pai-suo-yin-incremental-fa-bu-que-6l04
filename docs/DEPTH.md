@@ -17,6 +17,7 @@
 | M5 | `shard_rollback` | 仓级世代原子回滚、历史段完整性校验与查询缓存指纹轮换失效 | `src/fresh_index_ledger/shard_rollback/epoch_reverter.py` `src/fresh_index_ledger/shard_rollback/service.py` `src/fresh_index_ledger/shard_rollback/contracts.py` | `tests/test_shard_rollback.py` |
 | M6 | `posting_query_engine` | 多字段 BM25 与鲜度衰减融合排序、零命中降级与缓存指纹校验 | `src/fresh_index_ledger/posting_query_engine/bm25_freshness_ranker.py` `src/fresh_index_ledger/posting_query_engine/service.py` `src/fresh_index_ledger/posting_query_engine/contracts.py` | `tests/test_posting_query_engine.py` |
 | M7 | `index_reconciler` | 活跃可售倒排与 WMS 物理库存对账、签名凭证落库及回滚审计台账 | `src/fresh_index_ledger/index_reconciler/ledger_auditor.py` `src/fresh_index_ledger/index_reconciler/service.py` `src/fresh_index_ledger/index_reconciler/contracts.py` | `tests/test_index_reconciler.py` |
+| M8 | `publish_gateway` | 乱序变更流双车道裁定（普通单调水位 + 修正独立通道）、逐报文依据回执、独立不可变段发布、冲突孤儿补偿与幂等重试 | `src/fresh_index_ledger/publish_gateway/adjudicator.py` `src/fresh_index_ledger/publish_gateway/service.py` `src/fresh_index_ledger/publish_gateway/orphan_cleanup.py` `src/fresh_index_ledger/publish_gateway/contracts.py`（兼容入口 `src/fresh_index_ledger/out_of_order_publish.py`，裁定口径见 `docs/OUT_OF_ORDER_POLICY.md`） | `tests/test_publish_gateway.py` |
 
 ## 深度登记表（TRAP）
 
@@ -29,6 +30,8 @@
 | TRAP-43 | 空查询、无命中词条或全量缺货撤单后的零相关查询兜底，杜绝除零与 NaN 并返回明确原因与可售候选 | `src/fresh_index_ledger/posting_query_engine/bm25_freshness_ranker.py:136` | `tests/test_posting_query_engine.py::TestPostingQueryEngine::test_zero_hit_query_returns_calibrated_empty_response_and_fallbacks` `tests/test_posting_query_engine.py::TestPostingQueryEngine::test_all_matching_skus_revoked_reports_revoked_empty_reason` |
 | TRAP-50 | 多字段 BM25 饱和归一化 + 货架鲜度衰减 + 倒数排名融合（RRF），避免未校准量纲碾压与非确定性并列 | `src/fresh_index_ledger/posting_query_engine/bm25_freshness_ranker.py:167` | `tests/test_posting_query_engine.py::TestPostingQueryEngine::test_bm25_and_freshness_rank_fusion_calibrated_and_prefers_fresher_sku` |
 | TRAP-54 | 世代原子回滚及缺货撤单时强制清空查询缓存表、单调递增 `cache_generation` 并轮换仓指纹，防止旧世代脏缓存继续命中 | `src/fresh_index_ledger/shard_rollback/epoch_reverter.py:229` | `tests/test_shard_rollback.py::TestShardRollback::test_rollback_invalidates_cached_queries_and_rotates_fingerprint` `tests/test_shard_rollback.py::TestShardRollback::test_manual_cache_purge_rotates_generation_and_records_journal` |
+| TRAP-55 | 乱序价库流的接纳口径二难：严格商品时刻水位拦弃会挡掉运营追溯修正，按到达 LWW + 修正标记又会在交错时价格回退。系统裁定双车道口径——普通报文按 `(sequence_no,event_ts)` 水位拦旧、修正走 `correction_id`/`correction_seq` 独立单调通道并按权威次序折叠入新段，逐裁决附中文依据回执 | `src/fresh_index_ledger/publish_gateway/adjudicator.py:adjudicate_stream` `src/fresh_index_ledger/publish_gateway/service.py:PublishStreamService.publish_stream` | `tests/test_publish_gateway.py::TestAdjudicatorPolicy::test_delayed_old_ordinary_after_newer_is_rejected_with_basis` `tests/test_publish_gateway.py::TestAdjudicatorPolicy::test_marked_correction_with_old_business_time_is_accepted` `tests/test_publish_gateway.py::TestPublishGatewayIntegration::test_sample_stream_receipt_rulings_and_no_price_regression` |
+| TRAP-56 | 发布冲突（CAS 旧版本/窗口重叠）发生在段文件与目录登记之后，失败路径若不补偿即留孤儿段；同键重试还可能重复建段。网关在激活失败时引用安全地删除本次暂存段登记与文件并写入 `cleanup` 回执，`idempotency_key` 成功回放、失败可重试且每次清孤儿 | `src/fresh_index_ledger/publish_gateway/orphan_cleanup.py:discard_staged_segment` `src/fresh_index_ledger/publish_gateway/service.py:433` | `tests/test_publish_gateway.py::TestPublishGatewayIntegration::test_conflict_failure_removes_orphan_and_retry_keeps_clean` `tests/test_publish_gateway.py::TestPublishGatewayIntegration::test_same_key_retry_replays_receipt_without_duplicate_segment` `tests/test_publish_gateway.py::TestPublishGatewayIntegration::test_legacy_publish_stale_conflict_leaves_no_orphan_segment` |
 
 ## 模块依赖图（严格 DAG）
 
@@ -40,5 +43,7 @@ core.epoch_db
   ├── M4 stockout_revoker          -> (WAL via core.epoch_db)
   ├── M5 shard_rollback            -> (WAL via core.epoch_db)
   ├── M6 posting_query_engine      -> M2.service, M3.service, M4.service
-  └── M7 index_reconciler          -> M2.service, M3.service, M4.service, M5.service
+  ├── M7 index_reconciler          -> M2.service, M3.service, M4.service, M5.service
+  └── M8 publish_gateway           -> M1.window_validator/contracts, M2.service, M3.service,
+                                      core.epoch_db (receipt/watermark/decision ledger + orphan compensation)
 ```

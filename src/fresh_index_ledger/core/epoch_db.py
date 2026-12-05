@@ -268,6 +268,90 @@ CREATE TABLE IF NOT EXISTS reconciliation_receipts (
     payload_json TEXT NOT NULL,
     created_ts TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS publish_receipts (
+    receipt_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL,
+    depot_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 1,
+    epoch_id TEXT,
+    segment_id TEXT,
+    parent_segment_id TEXT,
+    counts_json TEXT NOT NULL DEFAULT '{}',
+    policy_json TEXT NOT NULL DEFAULT '{}',
+    conflict_code TEXT,
+    conflict_detail TEXT,
+    cleanup_json TEXT,
+    receipt_json TEXT NOT NULL,
+    created_ts TEXT NOT NULL,
+    updated_ts TEXT NOT NULL,
+    completed_ts TEXT,
+    UNIQUE (depot_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS publish_event_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_id TEXT NOT NULL,
+    attempt_no INTEGER NOT NULL DEFAULT 1,
+    depot_id TEXT NOT NULL,
+    arrival_index INTEGER NOT NULL,
+    event_id TEXT NOT NULL,
+    sku_id TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
+    basis TEXT NOT NULL,
+    order_key_json TEXT,
+    payload_hash TEXT,
+    created_ts TEXT NOT NULL,
+    UNIQUE (receipt_id, attempt_no, arrival_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_publish_decisions_receipt
+    ON publish_event_decisions (receipt_id, attempt_no);
+
+CREATE TABLE IF NOT EXISTS sku_order_watermarks (
+    depot_id TEXT NOT NULL,
+    sku_id TEXT NOT NULL,
+    applied_event_id TEXT,
+    applied_sequence_no INTEGER,
+    applied_event_ts TEXT,
+    applied_price_effective_ts TEXT,
+    applied_order_key_json TEXT,
+    last_correction_id TEXT,
+    last_correction_seq INTEGER NOT NULL DEFAULT -1,
+    last_receipt_id TEXT NOT NULL,
+    updated_ts TEXT NOT NULL,
+    PRIMARY KEY (depot_id, sku_id)
+);
+
+CREATE TABLE IF NOT EXISTS applied_change_events (
+    depot_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    sku_id TEXT NOT NULL,
+    lane TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    sequence_no INTEGER,
+    event_ts TEXT,
+    price_effective_ts TEXT,
+    order_key_json TEXT,
+    correction_id TEXT,
+    correction_seq INTEGER,
+    corrects_event_id TEXT,
+    payload_hash TEXT NOT NULL,
+    receipt_id TEXT NOT NULL,
+    segment_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    applied_ts TEXT NOT NULL,
+    PRIMARY KEY (depot_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_applied_change_events_sku
+    ON applied_change_events (depot_id, sku_id);
+
+CREATE INDEX IF NOT EXISTS idx_applied_change_events_correction
+    ON applied_change_events (depot_id, correction_id);
 """
 
 

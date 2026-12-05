@@ -13,6 +13,7 @@
 5. `shard_rollback`：验证历史段完整性后原子回滚活跃世代，保留活跃缺货墓碑，强制清空该仓查询缓存并轮换缓存世代与仓指纹。
 6. `posting_query_engine`：执行多字段 BM25 饱和归一化 + 鲜度衰减 + RRF 融合排序，支持零命中与全量撤单诊断兜底及指纹级查询缓存。
 7. `index_reconciler`：对比活跃可售倒排集合与前置仓 WMS 物理库存，识别幽灵可售、索引漏录、价格及保质期漂移，输出 SHA-256 签名对账凭证与审计台账。
+8. `publish_gateway`（M8 乱序发布网关）：对乱序到达的调价/库存流执行系统裁定双车道口径——普通报文按 `(sequence_no, event_ts)` 商品水位拦弃延迟旧报防价格倒灌，运营追溯修正凭 `correction_id`/`correction_seq` 走独立单调通道兼容补录；逐报文输出带依据的发布回执，价库变动产出全新独立段号不改旧段，世代冲突时补偿清理孤儿段，`idempotency_key` 重试幂等。裁定口径见 `docs/OUT_OF_ORDER_POLICY.md`。
 
 ## 快速运行
 
@@ -24,9 +25,21 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 
 ### 运行 CLI 演示与异常流验证
 
-```bash
+```sh
 PYTHONPATH=src python3 -m fresh_index_ledger.cli demo
 PYTHONPATH=src python3 -m fresh_index_ledger.cli degraded
+PYTHONPATH=src python3 -m fresh_index_ledger.cli stream-demo
+```
+
+`stream-demo` 回放 `sample_data/out_of_order_stream.json`：乱序旧普通调价被拦弃（牛奶新价 2890 不被旧价 2690 回退）、追溯修正经修正通道接纳（香梨修正价 4990 可检索）、同键重试回放同一 `segment_id`、冲突探针返回 409 且清理证据显示段文件与目录行均删除。
+
+### 乱序流发布 HTTP 入口
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/publish_stream \
+  -H 'Content-Type: application/json' \
+  --data @sample_data/out_of_order_stream.json
+curl -s 'http://127.0.0.1:8000/api/publish_receipt?depot_id=SH-PD-07&idempotency_key=demo-ooo-stream-20261204-001'
 ```
 
 ### 启动本地 HTTP API 服务
@@ -53,5 +66,6 @@ curl -s http://127.0.0.1:${PORT:-18204}/healthz
 
 - 模块边界与 TRAP 映射见 `docs/DEPTH.md`
 - 存储结构与接口契约见 `docs/SPEC.md`
+- 乱序报文接纳裁定口径、裁决表与幂等/孤儿协议见 `docs/OUT_OF_ORDER_POLICY.md`
 - 默认检索与撤单阈值配置见 `configs/depot_index.json`
-- 示例增量批次与异常流样例见 `sample_data/`
+- 示例增量批次与异常流样例见 `sample_data/`（含 `out_of_order_stream.json` 乱序裁定样例）
